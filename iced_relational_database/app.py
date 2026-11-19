@@ -160,6 +160,18 @@ def topic_distribution(documents: pd.DataFrame) -> pd.DataFrame:
     return distribution
 
 
+def ordered_topic_names(
+    frame: pd.DataFrame, id_column: str = "topic_id", name_column: str = "topic_name"
+) -> list[str]:
+    return (
+        frame[[id_column, name_column]]
+        .dropna()
+        .drop_duplicates()
+        .sort_values(id_column)[name_column]
+        .tolist()
+    )
+
+
 def render_topic_explorer(documents: pd.DataFrame) -> None:
     st.subheader("Topic explorer")
     if documents.empty:
@@ -314,7 +326,7 @@ def render_dashboard(documents: pd.DataFrame, topic_view: str) -> None:
 
 
 def render_relationships(topic_ids: list[int], key_prefix: str = "relationships") -> None:
-    st.subheader("D3 — Shared-document relationships")
+    st.subheader("Shared-document relationships")
     if len(topic_ids) < 2:
         st.info("Select at least two topics in the sidebar to display relationships.")
         return
@@ -337,6 +349,10 @@ def render_relationships(topic_ids: list[int], key_prefix: str = "relationships"
     relations["topic_b_name"] = relations.apply(
         lambda row: format_topic_name(row["topic_b_label"], row["topic_b"]), axis=1
     )
+    st.caption("Shared-document counts use the full corpus for the selected topics.")
+    if relations.empty:
+        st.info("No shared-document relationships are available for these topics.")
+        return
     st.dataframe(
         relations[["topic_a_name", "topic_b_name", "shared_documents"]].rename(
             columns={
@@ -351,6 +367,10 @@ def render_relationships(topic_ids: list[int], key_prefix: str = "relationships"
     matrix = relations.pivot(
         index="topic_a_name", columns="topic_b_name", values="shared_documents"
     ).replace(0, float("nan"))
+    matrix = matrix.reindex(
+        index=ordered_topic_names(relations, "topic_a", "topic_a_name"),
+        columns=ordered_topic_names(relations, "topic_b", "topic_b_name"),
+    )
     if not matrix.empty:
         st.plotly_chart(
             px.imshow(
@@ -504,15 +524,17 @@ def render_graph_section(documents: pd.DataFrame, topic_ids: list[int]) -> None:
 
     with graph_tab_relational:
         relational = relations[relations["shared_documents"] > 0].copy()
-        st.caption("Nodes are topics; edges count documents assigned to both topics. The table is sorted by shared-document count.")
-        max_edges = max(len(relational), 1)
-        edge_limit = st.slider(
-            "Maximum relational edges",
-            min_value=1,
-            max_value=max_edges,
-            value=min(25, max_edges),
-            key="relational_edge_limit",
-        )
+        st.caption("Edges count documents assigned to both topics in the full corpus.")
+        max_edges = len(relational)
+        edge_limit = max_edges
+        if max_edges > 1:
+            edge_limit = st.slider(
+                "Maximum relational edges",
+                min_value=1,
+                max_value=max_edges,
+                value=min(25, max_edges),
+                key="relational_edge_limit",
+            )
         relational = relational.sort_values("shared_documents", ascending=False).head(edge_limit)
         st.dataframe(
             relational[
@@ -542,13 +564,16 @@ def render_graph_section(documents: pd.DataFrame, topic_ids: list[int]) -> None:
             step=0.01,
             key="semantic_cosine_threshold",
         )
-        top_k = st.slider(
-            "Maximum semantic neighbours per topic",
-            min_value=1,
-            max_value=max(len(topic_ids) - 1, 1),
-            value=min(3, max(len(topic_ids) - 1, 1)),
-            key="semantic_top_k",
-        )
+        max_neighbours = len(topic_ids) - 1
+        top_k = max_neighbours
+        if max_neighbours > 1:
+            top_k = st.slider(
+                "Maximum semantic neighbours per topic",
+                min_value=1,
+                max_value=max_neighbours,
+                value=min(3, max_neighbours),
+                key="semantic_top_k",
+            )
         candidate_edges = pd.concat(
             [
                 semantic_all.assign(
@@ -867,6 +892,7 @@ def render_personalized_visualization(documents: pd.DataFrame) -> None:
         st.info("Select at least one topic.")
         return
 
+    topic_order = ordered_topic_names(data)
     dimension_labels = {
         "Topic": "topic_name",
         "Year": "publication_year",
@@ -908,6 +934,7 @@ def render_personalized_visualization(documents: pd.DataFrame) -> None:
             x=x_column,
             y=y_column,
             color="topic_name",
+            category_orders={"topic_name": topic_order},
             symbol="source_code",
             hover_data=["document_id", "title", "topic_score"],
             labels={
@@ -931,6 +958,10 @@ def render_personalized_visualization(documents: pd.DataFrame) -> None:
             .reset_index(name="documents")
         )
         matrix = grouped.pivot(index=y_column, columns=x_column, values="documents").fillna(0)
+        if x_column == "topic_name":
+            matrix = matrix.reindex(columns=topic_order)
+        if y_column == "topic_name":
+            matrix = matrix.reindex(index=topic_order)
         if matrix.empty:
             st.info("The selected dimensions have no complete observations.")
             return
@@ -959,6 +990,7 @@ def render_personalized_visualization(documents: pd.DataFrame) -> None:
                 x=x_column,
                 y="documents",
                 color=color_column,
+                category_orders={"topic_name": topic_order},
                 barmode="group",
                 labels={
                     x_column: x_label,
@@ -968,11 +1000,14 @@ def render_personalized_visualization(documents: pd.DataFrame) -> None:
                 title=f"Distinct documents by {x_label}",
             )
         else:
+            if x_column == "topic_name":
+                aggregation = aggregation.set_index(x_column).reindex(topic_order).reset_index()
             figure = px.line(
                 aggregation,
                 x=x_column,
                 y="documents",
                 color=color_column,
+                category_orders={"topic_name": topic_order},
                 markers=True,
                 labels={
                     x_column: x_label,
@@ -1029,7 +1064,7 @@ def render_personalized_visualization(documents: pd.DataFrame) -> None:
         columns="topic_id",
         values="topic_score",
         aggfunc="max",
-    ).reindex(columns=selected_ids)
+    ).reindex(columns=sorted(selected_ids))
     sort_values = score_matrix[sort_topic_id].fillna(float("inf"))
     score_matrix = score_matrix.loc[sort_values.sort_values(ascending=True).index]
     score_matrix.columns = [
@@ -1066,26 +1101,35 @@ def render_personalized_visualization(documents: pd.DataFrame) -> None:
 
 
 def render_landscape_views(documents: pd.DataFrame) -> None:
-    st.subheader("Technology landscape and documentary sources")
-    st.caption("Counts refer to distinct documents; topic assignments are multi-label, so one document may contribute to several topics.")
     distribution = topic_distribution(documents)
     if distribution.empty:
         st.info("No documents match the current filters.")
         return
 
-    st.markdown("#### Topic prevalence")
+    st.subheader("Documents by topic")
+    preview_size = 12
+    show_all_topics = False
+    if len(distribution) > preview_size:
+        show_all_topics = st.checkbox(f"Show all {len(distribution)} topics", key="overview_show_all_topics")
+    visible_topics = distribution if show_all_topics else distribution.head(preview_size)
     st.plotly_chart(
         px.bar(
-            distribution.sort_values("documents"),
+            visible_topics.sort_values("documents"),
             x="documents",
             y="topic_label",
             orientation="h",
             labels={"documents": "Distinct documents", "topic_label": "Topic"},
+        ).update_layout(
+            height=max(260, 90 + 26 * len(visible_topics)),
+            margin=dict(t=10, b=40),
+            yaxis_title=None,
         ),
         use_container_width=True,
         key="landscape_topic_prevalence",
     )
+    st.caption("Each bar counts distinct documents. A document can belong to several topics.")
 
+    topic_order = ordered_topic_names(documents)
     source = (
         documents.groupby(["topic_name", "source_code"], as_index=False)["document_id"]
         .nunique()
@@ -1094,7 +1138,9 @@ def render_landscape_views(documents: pd.DataFrame) -> None:
     left, right = st.columns(2)
     with left:
         st.markdown("#### Topic × source counts")
-        heat = source.pivot(index="topic", columns="source_code", values="documents").fillna(0)
+        heat = source.pivot(index="topic", columns="source_code", values="documents").reindex(
+            index=topic_order
+        ).fillna(0)
         st.plotly_chart(
             px.imshow(
                 heat,
@@ -1116,6 +1162,7 @@ def render_landscape_views(documents: pd.DataFrame) -> None:
                 x="topic",
                 y="share",
                 color="source_code",
+                category_orders={"topic": topic_order},
                 barmode="stack",
                 labels={"topic": "Topic", "share": "Share of topic documents", "source_code": "Source"},
             ).update_layout(yaxis_tickformat=".0%", xaxis_tickangle=-45),
@@ -1144,6 +1191,7 @@ def render_temporal_views(documents: pd.DataFrame) -> None:
             x="publication_year",
             y="documents",
             color="topic",
+            category_orders={"topic": ordered_topic_names(documents.dropna(subset=["publication_year"]))},
             markers=True,
             labels={"publication_year": "Year", "documents": "Distinct documents", "topic": "Topic"},
         ),
@@ -1205,6 +1253,7 @@ def render_maturity_views(documents: pd.DataFrame) -> None:
         st.info("No TRL observations are available.")
         return
     maturity["topic"] = maturity["topic_name"]
+    topic_order = ordered_topic_names(maturity)
     left, right = st.columns(2)
     with left:
         st.markdown("#### Estimated TRL distribution within each topic")
@@ -1215,6 +1264,7 @@ def render_maturity_views(documents: pd.DataFrame) -> None:
                 x="topic",
                 y="predicted_trl",
                 color="topic",
+                category_orders={"topic": topic_order},
                 points="outliers",
                 labels={"topic": "Topic", "predicted_trl": "Estimated TRL"},
             ).update_layout(showlegend=False, xaxis_tickangle=-45).update_traces(
@@ -1251,7 +1301,9 @@ def render_maturity_views(documents: pd.DataFrame) -> None:
     counts = maturity.groupby(["topic", "predicted_trl"], as_index=False)["document_id"].nunique()
     counts = counts.rename(columns={"document_id": "documents"})
     counts["share"] = counts["documents"] / counts.groupby("topic")["documents"].transform("sum")
-    matrix = counts.pivot(index="topic", columns="predicted_trl", values="share").fillna(0)
+    matrix = counts.pivot(index="topic", columns="predicted_trl", values="share").reindex(
+        index=topic_order
+    ).fillna(0)
     st.plotly_chart(
         px.imshow(
             matrix,
@@ -1296,7 +1348,7 @@ def render_quality_views(documents: pd.DataFrame) -> None:
         values="topic_score",
         aggfunc="max",
         fill_value=0,
-    )
+    ).reindex(columns=ordered_topic_names(documents), fill_value=0)
     if not matrix.empty:
         st.markdown("#### Document × topic assignment matrix")
         st.plotly_chart(
@@ -1320,8 +1372,13 @@ def render_text_views(documents: pd.DataFrame) -> None:
         st.info("No text is available for the selected documents.")
         return
 
-    vectorizer = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), min_df=1, max_df=0.95)
     corpus = text.groupby("topic_name")["document_text"].agg(" ".join)
+    vectorizer = TfidfVectorizer(
+        stop_words="english",
+        ngram_range=(1, 2),
+        min_df=1,
+        max_df=1.0 if len(corpus) == 1 else 0.95,
+    )
     matrix = vectorizer.fit_transform(corpus)
     terms = vectorizer.get_feature_names_out()
     rows = []
@@ -1339,6 +1396,7 @@ def render_text_views(documents: pd.DataFrame) -> None:
             color="topic",
             facet_col="topic",
             facet_col_wrap=3,
+            category_orders={"topic": ordered_topic_names(text)},
             orientation="h",
             labels={"tfidf": "Mean TF-IDF", "term": "Term", "topic": "Topic"},
         ),
@@ -1393,20 +1451,7 @@ def render_evidence(documents: pd.DataFrame) -> None:
     )
 
 
-st.title("ICED — Topic and maturity explorer")
-st.caption("Read-only exploration of the fixed relational SQLite database. Sanity-check technology labels are not used.")
-st.markdown(
-    """
-**Purpose:** This platform helps explore how technologies emerge, evolve and mature across the Cordis, Patent and SD documentary sources.
-It combines topic identification, estimated TRL profiles, temporal activity, source coverage and relationships between topics.
-Use the sidebar filters to focus the analysis; multi-label assignments mean that one document can contribute to several topics.
-
-**Use cases**
-- **Find where a technology is discussed:** open **Documents** to search document titles and inspect topic membership.
-- **Compare topics and assess maturity:** use **Maturity & TRL** to compare estimated TRL distributions and topic volume.
-- **Explore links between themes:** use **Relations & similarity** or **Personalized** to compare shared documents and topic-level similarities.
-"""
-)
+st.title("ICED · Technology explorer")
 
 try:
     topics = load_topics()
@@ -1416,65 +1461,71 @@ except Exception as error:
     st.error(str(error))
     st.stop()
 
-with st.sidebar:
-    st.header("Filters")
+view = st.radio(
+    "Explore",
+    ["Overview", "Trends", "Maturity", "Relations", "Documents", "Advanced"],
+    horizontal=True,
+    label_visibility="collapsed",
+)
+
+with st.expander("Filters"):
+    topic_labels = topics.set_index("topic_id")["topic_name"].to_dict()
     selected_topic_ids = st.multiselect(
-        "Topics",
-        topics["topic_id"].tolist(),
-        format_func=lambda value: topics.loc[topics.topic_id.eq(value), "topic_name"].iloc[0],
+        "Topics", list(topic_labels), format_func=topic_labels.__getitem__, placeholder="All topics"
     )
-    selected_sources = st.multiselect("Sources", sources, default=sources)
-    selected_years = st.multiselect("Years", years, default=years)
-    selected_trls = st.multiselect("Estimated TRL", list(range(1, 10)), default=list(range(1, 10)))
-    topic_view = st.radio(
-        "Topic representation",
-        ["Combined", "Different colors", "Separate figure per topic"],
-        index=1,
-        help="Choose whether selected topics are aggregated, differentiated by color, or plotted separately.",
-    )
-    st.divider()
-    st.write("The filters apply to topic-document observations. A document can appear more than once because topic assignments are multi-label.")
+    source_column, year_column, trl_column = st.columns(3)
+    selected_sources = source_column.multiselect("Sources", sources, placeholder="All sources")
+    selected_years = year_column.multiselect("Years", years, placeholder="All years")
+    selected_trls = trl_column.multiselect("Estimated TRL", list(range(1, 10)), placeholder="All levels")
 
 documents = filtered_documents(selected_topic_ids, selected_sources, selected_years, selected_trls)
-metric_a, metric_b, metric_c = st.columns(3)
-metric_a.metric("Documents", documents["document_id"].nunique())
-metric_b.metric("Topic observations", len(documents))
-metric_c.metric("Sources", documents["source_code"].nunique())
-
-tab_landscape, tab_temporal, tab_maturity, tab_relations, tab_documents, tab_quality, tab_text, tab_integrated, tab_personalized, tab_evidence = st.tabs(
-    [
-        "Landscape & sources",
-        "Temporal evolution",
-        "Maturity & TRL",
-        "Relations & similarity",
-        "Documents",
-        "Topic quality",
-        "Text & keywords",
-        "Integrated view",
-        "Personalized",
-        "TRL evidence",
-    ]
-)
-with tab_landscape:
-    render_landscape_views(documents)
-with tab_temporal:
-    render_temporal_views(documents)
-with tab_maturity:
-    render_maturity_views(documents)
-with tab_relations:
-    render_relationships(selected_topic_ids or topics["topic_id"].tolist())
-    render_graph_section(
-        documents, selected_topic_ids or topics["topic_id"].tolist()
+active_filters = [
+    label
+    for label, selection in (
+        ("Topics", selected_topic_ids),
+        ("Sources", selected_sources),
+        ("Years", selected_years),
+        ("Estimated TRL", selected_trls),
     )
-with tab_documents:
+    if selection
+]
+corpus_summary = (
+    f"Documents: {documents['document_id'].nunique()} · "
+    f"Topics: {documents['topic_id'].nunique()} · Sources: {documents['source_code'].nunique()}"
+)
+if active_filters:
+    corpus_summary += " · Filtered by " + ", ".join(active_filters)
+st.caption(corpus_summary)
+
+if view == "Overview":
+    render_landscape_views(documents)
+elif view == "Trends":
+    render_temporal_views(documents)
+elif view == "Maturity":
+    maturity_view = st.radio(
+        "Maturity view", ["TRL profiles", "Evidence passages"], horizontal=True, label_visibility="collapsed"
+    )
+    if maturity_view == "TRL profiles":
+        render_maturity_views(documents)
+    else:
+        render_evidence(documents)
+elif view == "Relations":
+    relation_topic_ids = selected_topic_ids or list(topic_labels)
+    relations_view = st.radio(
+        "Relations view", ["Graphs", "Shared-document matrix"], horizontal=True, label_visibility="collapsed"
+    )
+    if relations_view == "Graphs":
+        render_graph_section(documents, relation_topic_ids)
+    else:
+        render_relationships(relation_topic_ids)
+elif view == "Documents":
     render_topic_explorer(documents)
-with tab_quality:
-    render_quality_views(documents)
-with tab_text:
-    render_text_views(documents)
-with tab_integrated:
-    render_integrated_view(documents)
-with tab_personalized:
-    render_personalized_visualization(documents)
-with tab_evidence:
-    render_evidence(documents)
+else:
+    advanced_views = {
+        "Custom chart": render_personalized_visualization,
+        "Text & keywords": render_text_views,
+        "Topic quality": render_quality_views,
+        "Integrated view": render_integrated_view,
+    }
+    advanced_view = st.selectbox("Visualization", list(advanced_views))
+    advanced_views[advanced_view](documents)
