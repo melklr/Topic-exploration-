@@ -1395,6 +1395,18 @@ def render_evidence(documents: pd.DataFrame) -> None:
 
 st.title("ICED — Topic and maturity explorer")
 st.caption("Read-only exploration of the fixed relational SQLite database. Sanity-check technology labels are not used.")
+st.markdown(
+    """
+**Purpose:** This platform helps explore how technologies emerge, evolve and mature across the Cordis, Patent and SD documentary sources.
+It combines topic identification, estimated TRL profiles, temporal activity, source coverage and relationships between topics.
+Use the sidebar filters to focus the analysis; multi-label assignments mean that one document can contribute to several topics.
+
+**Use cases**
+- **Find where a technology is discussed:** open **Documents** to search document titles and inspect topic membership.
+- **Compare topics and assess maturity:** use **Maturity & TRL** to compare estimated TRL distributions and topic volume.
+- **Explore links between themes:** use **Relations & similarity** or **Personalized** to compare shared documents and topic-level similarities.
+"""
+)
 
 try:
     topics = load_topics()
