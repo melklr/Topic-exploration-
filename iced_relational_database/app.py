@@ -173,29 +173,64 @@ def ordered_topic_names(
 
 
 def render_topic_explorer(documents: pd.DataFrame) -> None:
-    st.subheader("Topic explorer")
     if documents.empty:
         st.info("No documents match the current filters.")
         return
-    topics = topic_distribution(documents)
-    selected = st.selectbox(
-        "Select a topic to inspect",
-        topics["topic_id"].tolist(),
-        format_func=lambda value: topics.loc[topics.topic_id.eq(value), "topic_name"].iloc[0],
+
+    topics = (
+        documents[["topic_id", "topic_name"]]
+        .dropna()
+        .drop_duplicates()
+        .sort_values("topic_id")
+        .set_index("topic_id")["topic_name"]
+        .to_dict()
     )
-    selected_documents = documents[documents["topic_id"].eq(selected)].copy()
-    st.caption("Cleaned titles are shown when available; click a column header to sort the table.")
+    if not topics:
+        st.info("No topics are available for the current filters.")
+        return
+
+    selected = st.selectbox("Topic to inspect", list(topics), format_func=topics.__getitem__)
+    selected_documents = documents[documents["topic_id"].eq(selected)]
+    document_count = selected_documents["document_id"].nunique()
+    st.caption(f"{document_count} distinct documents in this topic under the current filters.")
+
+    profile_view = st.radio(
+        "Topic profile",
+        ["Distributions", "Crossed views"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+    if profile_view == "Distributions":
+        render_topic_distributions(selected_documents)
+    else:
+        render_topic_cross_views(selected_documents)
+
+    st.subheader("Documents in this topic")
     st.dataframe(
         selected_documents[
             [
-                "document_id",
+                "display_title",
                 "source_code",
                 "publication_year",
                 "predicted_trl",
+                "topic_score",
                 "trl_similarity",
-                "display_title",
+                "document_id",
             ]
         ],
+        column_config={
+            "display_title": "Title",
+            "source_code": "Source",
+            "publication_year": st.column_config.NumberColumn("Year", format="%d"),
+            "predicted_trl": st.column_config.NumberColumn("Estimated TRL", format="%d"),
+            "topic_score": st.column_config.NumberColumn(
+                "Topic score", help="Score assigned to this document for the selected topic."
+            ),
+            "trl_similarity": st.column_config.NumberColumn(
+                "TRL similarity", help="Semantic similarity associated with the estimated TRL."
+            ),
+            "document_id": "Document ID",
+        },
         use_container_width=True,
         hide_index=True,
     )
@@ -205,6 +240,91 @@ def render_topic_explorer(documents: pd.DataFrame) -> None:
         file_name=f"topic_{selected}_documents.csv",
         mime="text/csv",
     )
+
+
+def render_topic_distributions(selected_documents: pd.DataFrame) -> None:
+    dimensions = [
+        ("source_code", "Source"),
+        ("publication_year", "Publication year"),
+        ("predicted_trl", "Estimated TRL"),
+    ]
+    for column, (dimension, label) in zip(st.columns(len(dimensions)), dimensions):
+        with column:
+            counts = (
+                selected_documents.groupby(dimension)["document_id"]
+                .nunique()
+                .sort_index()
+                .rename("documents")
+            )
+            if counts.empty:
+                st.info(f"No {label.lower()} values are available.")
+                continue
+
+            chart = px.bar(
+                counts.reset_index(),
+                x=dimension,
+                y="documents",
+                labels={dimension: label, "documents": "Documents"},
+            ).update_layout(height=250, margin=dict(l=8, r=8, t=8, b=12))
+            chart.update_yaxes(rangemode="tozero")
+            if dimension == "predicted_trl":
+                chart.update_xaxes(tickmode="linear", tick0=1, dtick=1, range=[0.5, 9.5])
+            st.plotly_chart(chart, use_container_width=True, key=f"topic_profile_{dimension}")
+
+
+def render_topic_cross_views(documents: pd.DataFrame) -> None:
+    source_column, score_column = st.columns(2)
+    with source_column:
+        st.subheader("Source × publication year")
+        activity = documents.dropna(subset=["publication_year"])
+        if activity.empty:
+            st.info("No publication years are available for this topic.")
+        else:
+            counts = activity.pivot_table(
+                index="source_code",
+                columns="publication_year",
+                values="document_id",
+                aggfunc="nunique",
+                fill_value=0,
+            )
+            st.plotly_chart(
+                px.imshow(
+                    counts,
+                    text_auto=True,
+                    aspect="auto",
+                    color_continuous_scale="Blues",
+                    labels={"x": "Publication year", "y": "Source", "color": "Distinct documents"},
+                ).update_xaxes(type="category"),
+                use_container_width=True,
+                key="topic_profile_source_year",
+            )
+
+    with score_column:
+        st.subheader("Topic score × estimated TRL")
+        scored = documents.dropna(subset=["topic_score", "predicted_trl"])
+        if scored.empty:
+            st.info("No documents have both a topic score and an estimated TRL.")
+        else:
+            st.plotly_chart(
+                px.scatter(
+                    scored,
+                    x="topic_score",
+                    y="predicted_trl",
+                    color="source_code",
+                    hover_name="display_title",
+                    hover_data=["publication_year", "document_id"],
+                    opacity=0.75,
+                    labels={
+                        "topic_score": "Topic assignment score",
+                        "predicted_trl": "Estimated TRL",
+                        "source_code": "Source",
+                        "publication_year": "Publication year",
+                        "document_id": "Document ID",
+                    },
+                ).update_yaxes(tickmode="linear", tick0=1, dtick=1, range=[0.5, 9.5]),
+                use_container_width=True,
+                key="topic_profile_score_trl",
+            )
 
 
 def render_dashboard(documents: pd.DataFrame, topic_view: str) -> None:
@@ -1173,7 +1293,6 @@ def render_landscape_views(documents: pd.DataFrame) -> None:
 
 def render_temporal_views(documents: pd.DataFrame) -> None:
     st.subheader("Temporal evolution and emergence")
-    st.caption("Temporal counts are distinct documents per year and topic; lines are ordered chronologically.")
     temporal = (
         documents.dropna(subset=["publication_year"])
         .groupby(["publication_year", "topic_name"], as_index=False)["document_id"]
@@ -1184,7 +1303,27 @@ def render_temporal_views(documents: pd.DataFrame) -> None:
         st.info("No publication years are available.")
         return
 
+    time_view = st.radio(
+        "Temporal view", ["Trajectories", "Topic × year"], horizontal=True, label_visibility="collapsed"
+    )
+    if time_view == "Topic × year":
+        topic_order = ordered_topic_names(documents.dropna(subset=["publication_year"]))
+        matrix = temporal.pivot(index="topic", columns="publication_year", values="documents")
+        matrix = matrix.reindex(index=topic_order).fillna(0)
+        st.plotly_chart(
+            px.imshow(
+                matrix,
+                aspect="auto",
+                color_continuous_scale="Blues",
+                labels={"x": "Publication year", "y": "Topic", "color": "Distinct documents"},
+            ).update_xaxes(type="category").update_layout(height=max(360, 100 + 20 * len(matrix))),
+            use_container_width=True,
+            key="temporal_topic_year_matrix",
+        )
+        return
+
     st.markdown("#### Topic trajectories")
+    st.caption("Temporal counts are distinct documents per year and topic; lines are ordered chronologically.")
     st.plotly_chart(
         px.line(
             temporal,
@@ -1316,6 +1455,78 @@ def render_maturity_views(documents: pd.DataFrame) -> None:
         ),
         use_container_width=True,
         key="maturity_normalized_heatmap",
+    )
+
+
+def render_source_maturity(documents: pd.DataFrame) -> None:
+    st.subheader("Estimated TRL by source")
+    counts = (
+        documents.dropna(subset=["predicted_trl"])
+        .groupby(["source_code", "predicted_trl"], as_index=False)["document_id"]
+        .nunique()
+        .rename(columns={"document_id": "documents"})
+    )
+    if counts.empty:
+        st.info("No TRL observations are available.")
+        return
+
+    counts["share"] = counts["documents"] / counts.groupby("source_code")["documents"].transform("sum")
+    counts["level"] = counts["predicted_trl"].astype(int).astype(str)
+    st.caption("Each bar shows the share of distinct documents with an estimated TRL within a source.")
+    st.plotly_chart(
+        px.bar(
+            counts,
+            x="source_code",
+            y="share",
+            color="level",
+            barmode="stack",
+            category_orders={"level": [str(level) for level in range(1, 10)]},
+            hover_data={"documents": True, "share": ":.1%"},
+            labels={
+                "source_code": "Source",
+                "share": "Share of documents",
+                "level": "Estimated TRL",
+                "documents": "Distinct documents",
+            },
+        ).update_yaxes(tickformat=".0%"),
+        use_container_width=True,
+        key="maturity_by_source",
+    )
+
+
+def render_evidence_coverage(documents: pd.DataFrame) -> None:
+    st.subheader("Documentary coverage by topic")
+    if documents.empty:
+        st.info("No documents match the current filters.")
+        return
+
+    profile = documents.groupby(["topic_id", "topic_name"], as_index=False).agg(
+        documents=("document_id", "nunique"),
+        sources=("source_code", "nunique"),
+        years=("publication_year", "nunique"),
+        trl_levels=("predicted_trl", "nunique"),
+    ).sort_values("topic_id")
+    st.caption("Each point represents a topic. Its size shows document count and its color shows the number of estimated TRL levels present.")
+    st.plotly_chart(
+        px.scatter(
+            profile,
+            x="sources",
+            y="years",
+            size="documents",
+            color="trl_levels",
+            hover_name="topic_name",
+            hover_data=["documents"],
+            opacity=0.7,
+            color_continuous_scale="Cividis",
+            labels={
+                "sources": "Number of sources",
+                "years": "Number of publication years",
+                "documents": "Distinct documents",
+                "trl_levels": "Estimated TRL levels",
+            },
+        ).update_xaxes(dtick=1).update_yaxes(dtick=1),
+        use_container_width=True,
+        key="advanced_evidence_coverage",
     )
 
 
@@ -1463,7 +1674,7 @@ except Exception as error:
 
 view = st.radio(
     "Explore",
-    ["Overview", "Trends", "Maturity", "Relations", "Documents", "Advanced"],
+    ["Overview", "Trends", "Maturity", "Relations", "Topic & documents", "Advanced"],
     horizontal=True,
     label_visibility="collapsed",
 )
@@ -1490,7 +1701,7 @@ active_filters = [
     if selection
 ]
 corpus_summary = (
-    f"Documents: {documents['document_id'].nunique()} · "
+    f"Corpus · Documents: {documents['document_id'].nunique()} · "
     f"Topics: {documents['topic_id'].nunique()} · Sources: {documents['source_code'].nunique()}"
 )
 if active_filters:
@@ -1503,10 +1714,12 @@ elif view == "Trends":
     render_temporal_views(documents)
 elif view == "Maturity":
     maturity_view = st.radio(
-        "Maturity view", ["TRL profiles", "Evidence passages"], horizontal=True, label_visibility="collapsed"
+        "Maturity view", ["TRL profiles", "By source", "Evidence passages"], horizontal=True, label_visibility="collapsed"
     )
     if maturity_view == "TRL profiles":
         render_maturity_views(documents)
+    elif maturity_view == "By source":
+        render_source_maturity(documents)
     else:
         render_evidence(documents)
 elif view == "Relations":
@@ -1518,7 +1731,7 @@ elif view == "Relations":
         render_graph_section(documents, relation_topic_ids)
     else:
         render_relationships(relation_topic_ids)
-elif view == "Documents":
+elif view == "Topic & documents":
     render_topic_explorer(documents)
 else:
     advanced_views = {
@@ -1526,6 +1739,7 @@ else:
         "Text & keywords": render_text_views,
         "Topic quality": render_quality_views,
         "Integrated view": render_integrated_view,
+        "Evidence coverage": render_evidence_coverage,
     }
     advanced_view = st.selectbox("Visualization", list(advanced_views))
     advanced_views[advanced_view](documents)
