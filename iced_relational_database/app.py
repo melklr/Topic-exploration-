@@ -4,6 +4,7 @@ import sqlite3
 import re
 import json
 from collections import Counter
+from html import escape
 from itertools import combinations
 from math import cos, pi, sin
 from pathlib import Path
@@ -12,7 +13,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import networkx as nx
-from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 import streamlit as st
 
@@ -189,6 +190,13 @@ def render_topic_explorer(documents: pd.DataFrame) -> None:
         st.info("No topics are available for the current filters.")
         return
 
+    detail_view = st.radio(
+        "Topic detail", ["Topic profile", "TRL & top phrases"], horizontal=True, label_visibility="collapsed"
+    )
+    if detail_view == "TRL & top phrases":
+        render_topic_trl_phrases(documents, topics)
+        return
+
     selected = st.selectbox("Topic to inspect", list(topics), format_func=topics.__getitem__)
     selected_documents = documents[documents["topic_id"].eq(selected)]
     document_count = selected_documents["document_id"].nunique()
@@ -240,6 +248,175 @@ def render_topic_explorer(documents: pd.DataFrame) -> None:
         file_name=f"topic_{selected}_documents.csv",
         mime="text/csv",
     )
+
+
+def prepare_topic_phrase_text(title: str, abstract: str, pretreated: str) -> str:
+    title = re.sub(r"\b(?:19|20)\d{2}\b.*$", "", title).strip()
+    if len(abstract.strip()) >= 120:
+        content = abstract.strip()
+    else:
+        content = pretreated.strip()
+        # PDF extraction often renders the abstract heading as "A B S T R A C T".
+        start = re.search(r"\ba\s*b\s*s\s*t\s*r\s*a\s*c\s*t\b\s*[:.]?\s*", content, re.IGNORECASE)
+        if start:
+            rest = content[start.end():]
+            end = re.search(r"(?:^|\s)(?:1\s*[.)]\s*)?introduction\b", rest, re.IGNORECASE)
+            if end:
+                content = rest[:end.start()].strip()
+    if content.casefold().startswith(title.casefold()):
+        return content
+    return f"{title}\n{content}".strip()
+
+
+TOPIC_PHRASE_STOP_WORDS = ENGLISH_STOP_WORDS | {
+    "abstract", "article", "authors", "author", "copyright", "european", "europe",
+    "elsevier", "doi", "journal", "http", "https", "www", "periodic", "reporting",
+    "period", "present", "invention", "according", "embodiment", "claim", "claims",
+    "fig", "figure", "table", "document", "results", "summary", "objective", "objectives",
+    "project", "centre", "sme", "dedicated", "based", "achieving", "optimal", "comprehensive", "review",
+}
+
+
+def topic_phrase_ngrams(text: str) -> list[str]:
+    text = re.sub(r"(?<=\w)-\s+(?=\w)", "", text.lower())
+    terms = []
+    for sentence in re.split(r"[.!?;:]+|\n", text):
+        tokens = re.findall(r"(?u)\b[a-z][a-z0-9]{1,}\b", sentence)
+        for index in range(len(tokens)):
+            for size in (2, 3):
+                phrase = tokens[index:index + size]
+                if len(phrase) == size and all(word not in TOPIC_PHRASE_STOP_WORDS for word in phrase):
+                    terms.append(" ".join(phrase))
+    return terms
+
+
+@st.cache_data
+def rank_topic_phrases(topic_id: int) -> dict[str, list[tuple[str, float]]]:
+    """Fit TF-IDF to all records assigned to the topic, as in the publication notebook."""
+    records = pd.read_sql_query(
+        """
+        SELECT d.document_id, COALESCE(d.title, '') AS title,
+               COALESCE(d.abstract, '') AS abstract, COALESCE(d.pretreated_text, '') AS pretreated_text
+        FROM documents d
+        JOIN document_topics t ON t.document_id = d.document_id
+        WHERE t.topic_id = ?
+        """,
+        get_connection(),
+        params=(topic_id,),
+    )
+    terms_by_record = [
+        topic_phrase_ngrams(prepare_topic_phrase_text(row.title, row.abstract, row.pretreated_text))
+        for row in records.itertuples(index=False)
+    ]
+    if not any(terms_by_record):
+        return {}
+    # The analyzer receives pre-tokenized n-grams so the same extraction governs the empty-text check.
+    vectorizer = TfidfVectorizer(analyzer=list, sublinear_tf=True)
+    weights = vectorizer.fit_transform(terms_by_record)
+    terms = vectorizer.get_feature_names_out()
+    return {
+        document_id: sorted(
+            ((str(terms[index]), float(score)) for index, score in zip(row.indices, row.data)),
+            key=lambda term: (-term[1], term[0]),
+        )[:3]
+        for document_id, row in zip(records["document_id"], weights)
+    }
+
+
+def topic_trl_phrase_figure(
+    documents: pd.DataFrame, phrases: dict[str, list[tuple[str, float]]]
+) -> go.Figure:
+    rows = documents.sort_values(["publication_year", "source_code", "document_id"]).reset_index(drop=True)
+    years = rows["publication_year"].map(lambda year: str(int(year)) if pd.notna(year) else "Unknown")
+    sources = rows["source_code"].replace({"Cordis": "CORDIS", "Patent": "Patent", "SD": "Publication"})
+    source_colors = {"Cordis": "#0072B2", "Patent": "#C57900", "SD": "#007F68"}
+    source_symbols = {"Cordis": "circle", "Patent": "square", "SD": "triangle-up"}
+    term_text = []
+    hover_text = []
+    for row in rows.itertuples(index=False):
+        ranked = phrases.get(row.document_id, [])
+        term_text.append(
+            "<br>".join(f"{index}. {escape(term)}" for index, (term, _) in enumerate(ranked, start=1))
+            or "No eligible phrases"
+        )
+        hover_terms = "<br>".join(f"{escape(term)} ({score:.3f})" for term, score in ranked)
+        hover_text.append(f"<b>{escape(row.display_title)}</b><br>{escape(str(row.document_id))}<br>{hover_terms}")
+
+    figure = go.Figure()
+    for group, (year, positions) in enumerate(years.groupby(years, sort=False).groups.items()):
+        first, last = positions[0], positions[-1]
+        if group % 2 == 0:
+            figure.add_hrect(
+                y0=first - 0.5, y1=last + 0.5, fillcolor="rgba(120,155,185,0.10)",
+                line_width=0, layer="below",
+            )
+        figure.add_annotation(x=0.015, y=(first + last) / 2, text=f"<b>{year}</b>", xanchor="left", showarrow=False)
+
+    level_positions = {level: 0.30 + (level - 1) * 0.026 for level in range(1, 10)}
+    for level, position in level_positions.items():
+        figure.add_shape(
+            type="line", x0=position, x1=position, y0=-0.48, y1=len(rows) - 0.5,
+            line=dict(color="rgba(120,155,185,0.38)", width=1), layer="below",
+        )
+        figure.add_annotation(x=position, y=-0.72, text=str(level), showarrow=False, font=dict(size=10))
+    for x, y, header, anchor in [
+        (0.015, -1.15, "Year", "left"),
+        (0.115, -1.15, "Source", "left"),
+        (level_positions[5], -1.28, "Estimated TRL", "center"),
+        (0.57, -1.15, "Top 3 TF-IDF n-grams", "left"),
+    ]:
+        figure.add_annotation(x=x, y=y, text=f"<b>{header}</b>", xanchor=anchor, showarrow=False)
+
+    indices = list(rows.index)
+    figure.add_scatter(
+        x=[0.115] * len(rows), y=indices, text=sources.tolist(),
+        textposition="middle right", mode="text", hoverinfo="skip",
+    )
+    figure.add_scatter(
+        x=[level_positions.get(level) for level in rows["predicted_trl"]], y=indices,
+        mode="markers", marker=dict(
+            size=10,
+            color=rows["source_code"].map(source_colors).fillna("#64748B").tolist(),
+            symbol=rows["source_code"].map(source_symbols).fillna("circle").tolist(),
+        ),
+        customdata=hover_text, hovertemplate="%{customdata}<extra></extra>",
+    )
+    figure.add_scatter(
+        x=[0.57] * len(rows), y=indices, text=term_text, textposition="middle right", mode="text",
+        customdata=hover_text, hovertemplate="%{customdata}<extra></extra>",
+    )
+    figure.update_layout(
+        height=max(220, 64 + 56 * len(rows)), margin=dict(l=8, r=8, t=8, b=8),
+        showlegend=False, dragmode=False,
+        xaxis=dict(range=[0, 1], visible=False, fixedrange=True),
+        yaxis=dict(range=[len(rows) - 0.48, -1.65], visible=False, fixedrange=True),
+    )
+    return figure
+
+
+def render_topic_trl_phrases(documents: pd.DataFrame, topics: dict[int, str]) -> None:
+    default_topic = 21 if 21 in topics else next(iter(topics))
+    selected_topics = st.multiselect(
+        "Topics to visualize", list(topics), default=[default_topic], format_func=topics.__getitem__,
+        help="The paper's maintenance topic T21 appears as T22 in the app.",
+    )
+    if not selected_topics:
+        st.info("Choose at least one topic.")
+        return
+
+    st.caption(
+        "Each row is a document. Phrases contain two or three words and are ranked by TF-IDF "
+        "within the full topic. Filters change which rows are shown. Hover over a marker or phrase for the document title and scores."
+    )
+    for topic_id in sorted(selected_topics):
+        rows = documents[documents["topic_id"].eq(topic_id)]
+        st.subheader(topics[topic_id])
+        st.plotly_chart(
+            topic_trl_phrase_figure(rows, rank_topic_phrases(topic_id)),
+            use_container_width=True,
+            key=f"topic_trl_phrases_{topic_id}",
+            config={"displayModeBar": False},
+        )
 
 
 def render_topic_distributions(selected_documents: pd.DataFrame) -> None:
