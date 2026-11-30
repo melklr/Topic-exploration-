@@ -1977,6 +1977,12 @@ st.html(
     """
     <style>
     #GithubIcon,
+    a:has(#GithubIcon),
+    button:has(#GithubIcon) {
+        visibility: hidden !important;
+        pointer-events: none !important;
+    }
+
     [data-testid="stHeader"] a[href*="github.com/"],
     [data-testid="stToolbar"] a[href*="github.com/"],
     [data-testid="stAppViewerBadge"] a[href*="github.com/"],
