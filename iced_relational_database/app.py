@@ -1983,6 +1983,9 @@ st.html(
         pointer-events: none !important;
     }
 
+    /* The deployed toolbar uses a button callback for its icon-only GitHub action. */
+    [data-testid="stToolbarActionButton"]:has([data-testid="stToolbarActionButtonIcon"].st-emotion-cache-1ftcr2x),
+    [data-testid="stToolbarActionButton"]:has(button[aria-label*="github" i], button[title*="github" i]),
     [data-testid="stHeader"] a[href*="github.com/"],
     [data-testid="stToolbar"] a[href*="github.com/"],
     [data-testid="stAppViewerBadge"] a[href*="github.com/"],
