@@ -8,6 +8,7 @@ from html import escape
 from itertools import combinations
 from math import cos, pi, sin
 from pathlib import Path
+from textwrap import shorten
 
 import pandas as pd
 import plotly.express as px
@@ -1397,6 +1398,137 @@ def render_personalized_visualization(documents: pd.DataFrame) -> None:
     )
 
 
+def render_corpus_overview(topic_labels: dict[int, str]) -> None:
+    source_counts = read_query(
+        "SELECT source_code, COUNT(*) AS records FROM documents GROUP BY source_code"
+    ).set_index("source_code")["records"]
+    coverage = read_query(
+        """
+        SELECT COUNT(DISTINCT dt.document_id) AS documents, COUNT(*) AS assignments
+        FROM document_topics dt
+        JOIN topics t ON t.topic_id = dt.topic_id
+        WHERE t.is_outlier = 0
+        """
+    ).iloc[0]
+    st.subheader("Railway freight corpus")
+    st.markdown(
+        f"The corpus contains **{source_counts.sum():,} railway freight records** from three sources: "
+        f"**{source_counts.get('Patent', 0):,} patents**, "
+        f"**{source_counts.get('SD', 0):,} scientific publications** and "
+        f"**{source_counts.get('Cordis', 0):,} CORDIS project records**. "
+        f"BERTopic identified **{len(topic_labels):,} topics**. "
+        f"**{coverage['documents']:,} records** received at least one topic, yielding "
+        f"**{coverage['assignments']:,} document–topic assignments**. "
+        "The same record can contribute to several topics."
+    )
+    render_scope_sankey(topic_labels)
+
+
+def render_scope_sankey(topic_labels: dict[int, str]) -> None:
+    # These are the curated correspondences from the paper's visual demonstrator.
+    scope_topics = {
+        "Digital Automatic Coupling": (8, 20, 24),
+        "Hydrogen Propulsion": (3, 26),
+        "Battery-electric propulsion": (0, 26),
+        "Autonomous Train Operation": (1,),
+        "Predictive Maintenance": (5, 17, 21),
+        "Condition Monitoring & IoT": (5, 17, 18, 19, 23, 28),
+        "Automated Freight Terminal": (29, 30),
+        "Digital Twin": (4, 11, 34, 35),
+    }
+    scope_palette = ("#557EA4", "#4A908B", "#BA893C", "#87749D", "#AE6867", "#719152", "#A58666", "#6C9DB4")
+    scope_colors = dict(zip(scope_topics, scope_palette))
+    counts = read_query(
+        """
+        SELECT topic_id, COUNT(DISTINCT document_id) AS records
+        FROM document_topics
+        GROUP BY topic_id
+        """
+    ).set_index("topic_id")["records"]
+    links = [
+        (scope, topic, int(counts[topic]))
+        for scope, topics in scope_topics.items()
+        for topic in topics
+        if topic in topic_labels and topic in counts.index
+    ]
+    st.subheader("Initial scopes and identified topics")
+    st.caption(
+        "Each ribbon represents a selected correspondence and is weighted by the topic’s "
+        "full-corpus record count. Topics linked to multiple scopes repeat their count on each ribbon."
+    )
+    if not links:
+        st.info("No scope–topic correspondences are available.")
+        return
+
+    scopes = [scope for scope in scope_topics if any(link[0] == scope for link in links)]
+    topics = sorted({topic for _, topic, _ in links})
+    node_index = {node: index for index, node in enumerate([*scopes, *topics])}
+    height = max(300, 110 + 24 * len(topics))
+    pad = 9
+    flow_height = 1 - (max(len(scopes), len(topics)) - 1) * pad / (height - 55)
+    total_weight = sum(weight for _, _, weight in links)
+
+    def centers(weights: list[int]) -> list[float]:
+        if len(weights) == 1:
+            return [0.5]
+        gap = (1 - flow_height) / (len(weights) - 1)
+        positions = []
+        current_top = 0.0
+        for weight in weights:
+            node_height = weight * flow_height / total_weight
+            positions.append(current_top + node_height / 2)
+            current_top += node_height + gap
+        return positions
+
+    left_weights = [sum(weight for name, _, weight in links if name == scope) for scope in scopes]
+    right_weights = [sum(weight for _, node, weight in links if node == topic) for topic in topics]
+    left_x, right_x = 0.28, 0.69
+    left_y, right_y = centers(left_weights), centers(right_weights)
+    short_topics = [shorten(topic_labels[topic], width=42, placeholder="…") for topic in topics]
+    link_colors = []
+    for scope, _, _ in links:
+        rgb = tuple(int(scope_colors[scope][index:index + 2], 16) for index in (1, 3, 5))
+        link_colors.append(f"rgba({rgb[0]},{rgb[1]},{rgb[2]},0.38)")
+
+    figure = go.Figure(
+        go.Sankey(
+            arrangement="fixed",
+            node=dict(
+                x=[left_x] * len(scopes) + [right_x] * len(topics),
+                y=left_y + right_y,
+                label=[""] * len(node_index),
+                customdata=[*scopes, *(topic_labels[topic] for topic in topics)],
+                hovertemplate="%{customdata}<extra></extra>",
+                color=[scope_colors[scope] for scope in scopes] + ["#A0AAB5"] * len(topics),
+                pad=pad, thickness=9, line=dict(width=0),
+            ),
+            link=dict(
+                source=[node_index[scope] for scope, _, _ in links],
+                target=[node_index[topic] for _, topic, _ in links],
+                value=[weight for _, _, weight in links],
+                color=link_colors,
+                customdata=[f"{escape(scope)} → {escape(topic_labels[topic])}" for scope, topic, _ in links],
+                hovertemplate="%{customdata}<br>Records in topic: %{value}<extra></extra>",
+            ),
+        )
+    )
+    for labels, positions, x, anchor in (
+        (scopes, left_y, left_x - 0.016, "right"),
+        (short_topics, right_y, right_x + 0.016, "left"),
+    ):
+        for label, y in zip(labels, positions):
+            figure.add_annotation(
+                x=x, y=1 - y, xref="paper", yref="paper", xanchor=anchor, text=escape(label), showarrow=False
+            )
+    for heading, x in (("Initial scopes", 0.01), ("Identified topics", right_x + 0.02)):
+        figure.add_annotation(
+            x=x, y=1.04, xref="paper", yref="paper", xanchor="left", yanchor="bottom",
+            text=f"<b>{heading}</b>", showarrow=False,
+        )
+    figure.update_layout(height=height, margin=dict(l=10, r=10, t=43, b=12), font=dict(size=11))
+    st.plotly_chart(figure, use_container_width=True, key="overview_scope_sankey")
+
+
 def render_landscape_views(documents: pd.DataFrame) -> None:
     distribution = topic_distribution(documents)
     if distribution.empty:
@@ -1500,7 +1632,7 @@ def render_temporal_views(documents: pd.DataFrame) -> None:
         return
 
     st.markdown("#### Topic trajectories")
-    st.caption("Temporal counts are distinct documents per year and topic; lines are ordered chronologically.")
+    st.caption("Markers show the observed annual counts. Smoothed lines guide the eye between observations.")
     st.plotly_chart(
         px.line(
             temporal,
@@ -1509,8 +1641,9 @@ def render_temporal_views(documents: pd.DataFrame) -> None:
             color="topic",
             category_orders={"topic": ordered_topic_names(documents.dropna(subset=["publication_year"]))},
             markers=True,
+            line_shape="spline",
             labels={"publication_year": "Year", "documents": "Distinct documents", "topic": "Topic"},
-        ),
+        ).update_traces(line_smoothing=0.65).update_yaxes(rangemode="tozero"),
         use_container_width=True,
         key="temporal_topic_trajectories",
     )
@@ -1839,6 +1972,21 @@ def render_evidence(documents: pd.DataFrame) -> None:
     )
 
 
+# Community Cloud can add a repository link to the app header and viewer badge.
+st.html(
+    """
+    <style>
+    #GithubIcon,
+    [data-testid="stHeader"] a[href*="github.com/"],
+    [data-testid="stToolbar"] a[href*="github.com/"],
+    [data-testid="stAppViewerBadge"] a[href*="github.com/"],
+    a[href*="github.com/melklr/Topic-exploration-" i] {
+        display: none !important;
+    }
+    </style>
+    """
+)
+
 st.title("ICED · Technology explorer")
 
 try:
@@ -1855,6 +2003,34 @@ view = st.radio(
     horizontal=True,
     label_visibility="collapsed",
 )
+
+view_introductions = {
+    "Overview": (
+        "Explore how the initial railway freight scopes relate to the topics identified in the corpus. "
+        "The charts below the Sankey show topic prevalence and source composition for the current filters."
+    ),
+    "Trends": (
+        "Track how the volume of records linked to each topic changes across publication years. "
+        "Use the trajectories to compare patterns or the matrix to read year-by-year counts."
+    ),
+    "Maturity": (
+        "Compare document-level Technology Readiness Level (TRL) estimates by topic or source. "
+        "Open Evidence passages to see the text retrieved for the maturity descriptors."
+    ),
+    "Relations": (
+        "Explore which topics share records and which use similar language. "
+        "The shared-document counts cover the full corpus for the selected topics. "
+        "The semantic graph uses the records in the current selection."
+    ),
+    "Topic & documents": (
+        "Choose a topic to see its documents and their distribution by source, year and estimated TRL. "
+        "Open TRL & top phrases to compare the terms and maturity estimates of documents across one or more topics."
+    ),
+    "Advanced": (
+        "Build a chart across selected dimensions or examine term profiles, assignment scores and documentary coverage."
+    ),
+}
+st.markdown(view_introductions[view])
 
 with st.expander("Filters"):
     topic_labels = topics.set_index("topic_id")["topic_name"].to_dict()
@@ -1886,6 +2062,7 @@ if active_filters:
 st.caption(corpus_summary)
 
 if view == "Overview":
+    render_corpus_overview(topic_labels)
     render_landscape_views(documents)
 elif view == "Trends":
     render_temporal_views(documents)
