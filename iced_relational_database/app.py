@@ -1976,6 +1976,10 @@ def render_evidence(documents: pd.DataFrame) -> None:
 st.html(
     """
     <style>
+    [data-iced-hide-fork] {
+        display: none !important;
+    }
+
     #GithubIcon,
     a:has(#GithubIcon),
     button:has(#GithubIcon) {
@@ -1993,7 +1997,28 @@ st.html(
         display: none !important;
     }
     </style>
-    """
+    <script>
+    (() => {
+        const observerKey = Symbol.for("iced.toolbarForkObserver");
+        window[observerKey]?.disconnect();
+
+        const updateForkVisibility = () => {
+            for (const action of document.querySelectorAll('[data-testid="stToolbarActionButton"]')) {
+                const label = action.querySelector('[data-testid="stToolbarActionButtonLabel"]');
+                const isFork = label?.textContent.trim().toLowerCase() === "fork";
+                action.toggleAttribute("data-iced-hide-fork", isFork);
+            }
+        };
+
+        const header = document.querySelector('[data-testid="stHeader"]');
+        const observer = new MutationObserver(updateForkVisibility);
+        observer.observe(header ?? document.body, {childList: true, subtree: true, characterData: true});
+        window[observerKey] = observer;
+        updateForkVisibility();
+    })();
+    </script>
+    """,
+    unsafe_allow_javascript=True,
 )
 
 st.title("ICED · Technology explorer")
